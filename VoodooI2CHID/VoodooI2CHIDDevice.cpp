@@ -20,6 +20,7 @@ bool VoodooI2CHIDDevice::init(OSDictionary* properties) {
     if (!super::init(properties))
         return false;
     awake = true;
+    managesACPIPower = false;
     bool temp = false;
     reset_event = &temp;
     memset(&hid_descriptor, 0, sizeof(VoodooI2CHIDDeviceHIDDescriptor));
@@ -120,6 +121,9 @@ IOReturn VoodooI2CHIDDevice::getHIDDescriptorAddress() {
 }
 
 void VoodooI2CHIDDevice::getInputReport() {
+    if (managesACPIPower && !awake)
+        return;
+
     IOBufferMemoryDescriptor* buffer;
     IOReturn ret;
     unsigned char* report = (unsigned char *)IOMalloc(hid_descriptor.wMaxInputLength);
@@ -270,6 +274,10 @@ void VoodooI2CHIDDevice::releaseResources() {
     }
 
     if (acpi_device) {
+        if (managesACPIPower) {
+            acpi_device->setACPIPowerManagementEnable(true);
+            managesACPIPower = false;
+        }
         OSSafeReleaseNULL(acpi_device);
     }
 
@@ -316,10 +324,9 @@ IOReturn VoodooI2CHIDDevice::resetHIDDeviceGated() {
     return kIOReturnSuccess;
 }
 
-IOReturn VoodooI2CHIDDevice::setHIDPowerState(VoodooI2CState state) {
+IOReturn VoodooI2CHIDDevice::setHIDPowerState(VoodooI2CState state, unsigned attempts) {
     VoodooI2CHIDDeviceCommand command;
     IOReturn ret = kIOReturnSuccess;
-    int attempts = 5;
     do {
         command.c.reg = hid_descriptor.wCommandRegister;
         command.c.opcode = 0x08;
@@ -327,7 +334,7 @@ IOReturn VoodooI2CHIDDevice::setHIDPowerState(VoodooI2CState state) {
 
         ret = api->writeI2C(command.data, 4);
         IOSleep(100);
-    } while (ret != kIOReturnSuccess && --attempts >= 0);
+    } while (ret != kIOReturnSuccess && --attempts > 0);
     return ret;
 }
 
@@ -409,9 +416,43 @@ void VoodooI2CHIDDevice::lookupQuirks() {
     }
 }
 
+void VoodooI2CHIDDevice::setManagedPowerState(bool on) {
+    if (on == awake)
+        return;
+
+    if (!on) {
+        awake = false;
+        stopInterrupt();
+        IOReturn status = setHIDPowerState(kVoodooI2CStateOff, 1);
+        IOLog("Wacom PM: SET_POWER SLEEP returned 0x%08x\n", (unsigned)status);
+        // Leave the device powered if the transport did not quiesce.
+        if (status == kIOReturnSuccess) {
+            status = acpi_device->evaluateObject("_PS3");
+            IOLog("Wacom PM: _PS3 returned 0x%08x\n", (unsigned)status);
+        }
+        return;
+    }
+
+    IOReturn status = acpi_device->evaluateObject("_PS0");
+    IOLog("Wacom PM: _PS0 returned 0x%08x\n", (unsigned)status);
+    if (status != kIOReturnSuccess)
+        return;
+
+    status = setHIDPowerState(kVoodooI2CStateOn);
+    IOLog("Wacom PM: SET_POWER ON returned 0x%08x\n", (unsigned)status);
+    if (status == kIOReturnSuccess) {
+        awake = true;
+        startInterrupt();
+    }
+}
+
 IOReturn VoodooI2CHIDDevice::setPowerState(unsigned long whichState, IOService* whatDevice) {
     if (whatDevice != this)
         return kIOReturnInvalid;
+    if (managesACPIPower) {
+        setManagedPowerState(whichState != 0);
+        return kIOPMAckImplied;
+    }
     if (whichState == 0) {
         if (awake) {
             setHIDPowerState(kVoodooI2CStateOff);
@@ -486,6 +527,21 @@ bool VoodooI2CHIDDevice::handleStart(IOService* provider) {
     lookupQuirks();
     resetHIDDevice();
 
+    // The X2G2 SSDT opts this device in only with the stock power AML.
+    // TPL0 and the I2C controller are sibling nodes in the ACPI power tree.
+    // Take ownership of TPL0 PM so its GPIO writes follow this HID callback.
+    if (hid_descriptor.wVendorID == 0x056a && hid_descriptor.wProductID == 0x483e) {
+        UInt32 optIn = 0;
+        if (acpi_device->evaluateInteger("WCPM", &optIn) == kIOReturnSuccess && optIn == 1) {
+            IOReturn status = acpi_device->setACPIPowerManagementEnable(false);
+            if (status != kIOReturnSuccess) {
+                IOLog("Wacom PM: could not take ACPI power ownership: 0x%08x\n", (unsigned)status);
+                goto exit;
+            }
+            managesACPIPower = true;
+            IOLog("Wacom PM: managing TPL0 power\n");
+        }
+    }
 
     PMinit();
     api->joinPMtree(this);
@@ -524,9 +580,13 @@ void VoodooI2CHIDDevice::stop(IOService* provider) {
     }
     IOLockUnlock(client_lock);
 
+    if (managesACPIPower)
+        PMstop();
+    bool stoppedManagedPM = managesACPIPower;
     releaseResources();
     OSSafeReleaseNULL(clients);
-    PMstop();
+    if (!stoppedManagedPM)
+        PMstop();
     super::stop(provider);
 }
 
