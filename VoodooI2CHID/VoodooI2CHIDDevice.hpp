@@ -254,6 +254,7 @@ class EXPORT VoodooI2CHIDDevice : public IOHIDDevice {
      */
 
     IOReturn setHIDPowerState(VoodooI2CState state, unsigned attempts = 6);
+    bool shouldManageACPIPower() const;
     void setManagedPowerState(bool on);
 
     /* Called by the OS's power management stack to notify the driver that it should change the power state of the deice

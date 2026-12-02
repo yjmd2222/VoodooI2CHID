@@ -7,6 +7,7 @@
 //
 
 #include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/pci/IOPCIDevice.h>
 #include <kern/locks.h>
 #include "VoodooI2CHIDDevice.hpp"
 #include "../../../VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp"
@@ -416,6 +417,49 @@ void VoodooI2CHIDDevice::lookupQuirks() {
     }
 }
 
+bool VoodooI2CHIDDevice::shouldManageACPIPower() const {
+    if (hid_descriptor.wVendorID != 0x056a || hid_descriptor.wProductID != 0x483e)
+        return false;
+    if (strcmp(acpi_device->getName(), "TPL0") != 0 || strcmp(name, "WCOM483E") != 0) {
+        IOLog("Wacom PM: unexpected ACPI identity %s/%s\n", acpi_device->getName(), name);
+        return false;
+    }
+
+    // Match the actual I2C controller's HP board ID. The system SMBIOS
+    // can be replaced by the bootloader.
+    for (IOService* provider = api; provider; provider = provider->getProvider()) {
+        auto pci = OSDynamicCast(IOPCIDevice, provider);
+        if (!pci)
+            continue;
+
+        const auto vendor = pci->configRead16(kIOPCIConfigVendorID);
+        const auto device = pci->configRead16(kIOPCIConfigDeviceID);
+        const auto boardVendor = pci->configRead16(kIOPCIConfigSubSystemVendorID);
+        const auto board = pci->configRead16(kIOPCIConfigSubSystemID);
+        if (vendor != 0x8086 || device != 0x9d60 || boardVendor != 0x103c || board != 0x82ca) {
+            IOLog("Wacom PM: unexpected PCI IDs %04x:%04x/%04x:%04x\n",
+                  (unsigned)vendor, (unsigned)device, (unsigned)boardVendor, (unsigned)board);
+            return false;
+        }
+
+        // The old SSDT supplies no-op _PSx wrappers. Its renamed methods
+        // identify that configuration, so leave normal HID PM in place.
+        const auto ps0 = acpi_device->validateObject("_PS0");
+        const auto ps3 = acpi_device->validateObject("_PS3");
+        const auto xps0 = acpi_device->validateObject("XPS0");
+        const auto xps3 = acpi_device->validateObject("XPS3");
+        if (ps0 != kIOReturnSuccess || ps3 != kIOReturnSuccess ||
+            xps0 == kIOReturnSuccess || xps3 == kIOReturnSuccess) {
+            IOLog("Wacom PM: unexpected ACPI methods _PS0=%08x _PS3=%08x XPS0=%08x XPS3=%08x\n",
+                  (unsigned)ps0, (unsigned)ps3, (unsigned)xps0, (unsigned)xps3);
+            return false;
+        }
+        return true;
+    }
+    IOLog("Wacom PM: PCI controller not found\n");
+    return false;
+}
+
 void VoodooI2CHIDDevice::setManagedPowerState(bool on) {
     if (on == awake)
         return;
@@ -527,20 +571,16 @@ bool VoodooI2CHIDDevice::handleStart(IOService* provider) {
     lookupQuirks();
     resetHIDDevice();
 
-    // The X2G2 SSDT opts this device in only with the stock power AML.
     // TPL0 and the I2C controller are sibling nodes in the ACPI power tree.
     // Take ownership of TPL0 PM so its GPIO writes follow this HID callback.
-    if (hid_descriptor.wVendorID == 0x056a && hid_descriptor.wProductID == 0x483e) {
-        UInt32 optIn = 0;
-        if (acpi_device->evaluateInteger("WCPM", &optIn) == kIOReturnSuccess && optIn == 1) {
-            IOReturn status = acpi_device->setACPIPowerManagementEnable(false);
-            if (status != kIOReturnSuccess) {
-                IOLog("Wacom PM: could not take ACPI power ownership: 0x%08x\n", (unsigned)status);
-                goto exit;
-            }
-            managesACPIPower = true;
-            IOLog("Wacom PM: managing TPL0 power\n");
+    if (shouldManageACPIPower()) {
+        IOReturn status = acpi_device->setACPIPowerManagementEnable(false);
+        if (status != kIOReturnSuccess) {
+            IOLog("Wacom PM: could not take ACPI power ownership: 0x%08x\n", (unsigned)status);
+            goto exit;
         }
+        managesACPIPower = true;
+        IOLog("Wacom PM: managing TPL0 power (HP 103c:82ca)\n");
     }
 
     PMinit();
