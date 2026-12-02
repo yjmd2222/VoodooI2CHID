@@ -57,6 +57,7 @@ class EXPORT VoodooI2CTouchscreenHIDEventDriver : public VoodooI2CMultitouchHIDE
     
     /* @inherit */
     void handleStop(IOService* provider) override;
+    IOReturn setProperties(OSObject* properties) override;
     
  protected:
     /* The transducer is checked for stylus operation and pointer event dispatched.  x,y,z & pressure information is
@@ -147,6 +148,8 @@ class EXPORT VoodooI2CTouchscreenHIDEventDriver : public VoodooI2CMultitouchHIDE
      * @y A pointer to the y coordinate
      */
     void checkRotation(IOFixed* x, IOFixed* y);
+    void mapDisplayViewport(IOFixed* x, IOFixed* y);
+    alignas(4) UInt32 displayViewport = 0;
     
     /* Execute a singletouch finger based pointer click and lift event */
     void fingerLift();

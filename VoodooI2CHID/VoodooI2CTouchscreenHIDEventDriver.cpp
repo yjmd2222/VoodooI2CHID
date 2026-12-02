@@ -116,6 +116,7 @@ void VoodooI2CTouchscreenHIDEventDriver::getCoordinates(VoodooI2CDigitiserTransd
     *y = ((transducer->coordinates.y.value() * 1.0f) / transducer->logical_max_y) * 65535;
 
     checkRotation(x, y);
+    mapDisplayViewport(x, y);
 }
 
 void VoodooI2CTouchscreenHIDEventDriver::checkRotation(IOFixed* x, IOFixed* y) {
@@ -130,6 +131,45 @@ void VoodooI2CTouchscreenHIDEventDriver::checkRotation(IOFixed* x, IOFixed* y) {
         if (current_rotation & kIOFBInvertY)
             *y = 65535 - *y;
     }
+}
+
+namespace {
+constexpr char viewportKey[] = "X2G2TouchViewport";
+constexpr UInt32 unit = 65536;
+constexpr UInt32 horizontal = 1U << 17;
+}
+
+IOReturn VoodooI2CTouchscreenHIDEventDriver::setProperties(OSObject* properties) {
+    auto dict = OSDynamicCast(OSDictionary, properties);
+    auto value = dict ? dict->getObject(viewportKey) : nullptr;
+    if (!value)
+        return super::setProperties(properties);
+
+    auto number = OSDynamicCast(OSNumber, value);
+    if (!number || getVendorID() != 0x056A || getProductID() != 0x483E)
+        return kIOReturnBadArgument;
+
+    auto packed = number->unsigned64BitValue();
+    auto fraction = packed & (horizontal - 1);
+    if (packed > (horizontal | unit) ||
+        (packed != 0 && (fraction < unit / 2 || fraction > unit)))
+        return kIOReturnBadArgument;
+
+    __atomic_store_n(&displayViewport, static_cast<UInt32>(packed), __ATOMIC_RELAXED);
+    setProperty(viewportKey, packed, 32);
+    return kIOReturnSuccess;
+}
+
+void VoodooI2CTouchscreenHIDEventDriver::mapDisplayViewport(IOFixed* x, IOFixed* y) {
+    auto packed = __atomic_load_n(&displayViewport, __ATOMIC_RELAXED);
+    if (!packed)
+        return;
+
+    auto fraction = packed & (horizontal - 1);
+    auto coordinate = (packed & horizontal) ? x : y;
+    auto inset = (unit - fraction) / 2;
+    auto mapped = (static_cast<SInt64>(*coordinate) - inset) * unit / fraction;
+    *coordinate = mapped < 0 ? 0 : mapped > 65535 ? 65535 : static_cast<IOFixed>(mapped);
 }
 
 IOReturn VoodooI2CTouchscreenHIDEventDriver::parseElements(UInt32) {
@@ -152,6 +192,7 @@ bool VoodooI2CTouchscreenHIDEventDriver::checkStylus(AbsoluteTime timestamp, Voo
             IOFixed stylus_pressure = ((stylus->tip_pressure.value() * 1.0f) /stylus->pressure_physical_max) * 65535;
             
             checkRotation(&x, &y);
+            mapDisplayViewport(&x, &y);
             
             if (stylus->barrel_switch.value() != HOVER && stylus->barrel_switch.value() != RIGHT_CLICK && (stylus->barrel_switch.value()-barrel_switch_offset) != RIGHT_CLICK)
                 barrel_switch_offset = stylus->barrel_switch.value();
